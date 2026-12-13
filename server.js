@@ -710,18 +710,67 @@ async function generateUniqueReferralCode() {
 // ================= NOTIFY + PUSH (paisa / reward / withdrawal / VIP) =================
 // In-app notification likhta hai aur saath me FCM push bhi bhejta hai (best-effort: fail hone par kuch nahi rukta).
 // Sirf wahi jagah lagaya hai jahan push kaam ka hai (deposit, withdrawal, reward, VIP). Match Joined / Coupon / Order me nahi.
+// ---- PUSH TARGETS: Android app (users/{uid}/fcmToken) + web/iPhone (users/{uid}/webFcmToken) ----
+// users/{uid}/pushOffApp === true  => user ne profile me Android notification toggle OFF kiya hai.
+// Web/iPhone me toggle OFF karne par webFcmToken hi hata diya jaata hai.
+function pushTargets(u) {
+  const out = [];
+  if (!u) return out;
+  const a = u.fcmToken;
+  if (typeof a === "string" && a.length > 0 && a !== "NA" && u.pushOffApp !== true) out.push({ token: a, key: "fcmToken", web: false });
+  const w = u.webFcmToken;
+  if (typeof w === "string" && w.length > 0) out.push({ token: w, key: "webFcmToken", web: true });
+  return out;
+}
+async function loadPushTargets(uid) {
+  const [a, w, off] = await Promise.all([
+    db.ref(`users/${uid}/fcmToken`).get(),
+    db.ref(`users/${uid}/webFcmToken`).get(),
+    db.ref(`users/${uid}/pushOffApp`).get(),
+  ]);
+  return pushTargets({ fcmToken: a.val(), webFcmToken: w.val(), pushOffApp: off.val() });
+}
+function withWebpush(msg, web) {
+  return web ? { ...msg, webpush: { headers: { Urgency: "high", TTL: "86400" } } } : msg;
+}
+const BAD_TOKEN_CODES = ["messaging/registration-token-not-registered", "messaging/invalid-registration-token"];
+async function sendToTargets(uid, targets, msg) {
+  let ok = 0;
+  await Promise.all(targets.map(async (t) => {
+    try { await admin.messaging().send(withWebpush({ ...msg, token: t.token }, t.web)); ok++; }
+    catch (e) {
+      if (e && BAD_TOKEN_CODES.includes(e.code)) db.ref(`users/${uid}/${t.key}`).remove().catch(() => {});
+      else console.log(`⚠️ push failed uid=${uid} (${t.key}): ${e && e.message}`);
+    }
+  }));
+  return ok;
+}
+// entries: [{uid,key,web,token}] -> 500 ke batches me sendEach; kharab token apne aap hat jaate hain
+async function sendBulk(entries, baseMsgFor) {
+  let success = 0, failed = 0;
+  for (let i = 0; i < entries.length; i += 500) {
+    const chunk = entries.slice(i, i + 500);
+    const r = await admin.messaging().sendEach(chunk.map((e) => withWebpush({ ...baseMsgFor(e), token: e.token }, e.web)));
+    success += r.successCount; failed += r.failureCount;
+    r.responses.forEach((x, j) => {
+      if (!x.success && x.error && BAD_TOKEN_CODES.includes(x.error.code)) {
+        console.log(`🗑️ Invalid token delete kar rahe hain UID: ${chunk[j].uid} (${chunk[j].key})`);
+        db.ref(`users/${chunk[j].uid}/${chunk[j].key}`).remove().catch(() => {});
+      }
+    });
+  }
+  return { success, failed };
+}
 async function pushToUser(uid, title, body, type) {
   try {
-    const t = (await db.ref(`users/${uid}/fcmToken`).get()).val();
-    if (!t || t === "NA") return;
-    await admin.messaging().send({
-      token: t,
+    const targets = await loadPushTargets(uid);
+    if (!targets.length) return;
+    await sendToTargets(uid, targets, {
       data: { title: String(title).slice(0, 100), body: String(body).slice(0, 300), type: String(type || "general") },
       android: { priority: "high" },
     });
   } catch (e) {
-    if (e && e.code === "messaging/registration-token-not-registered") { db.ref(`users/${uid}/fcmToken`).remove().catch(() => {}); }
-    else console.log(`⚠️ push failed uid=${uid}: ${e && e.message}`);
+    console.log(`⚠️ push failed uid=${uid}: ${e && e.message}`);
   }
 }
 async function notifyWithPush(uid, notif) {
@@ -752,23 +801,22 @@ async function sendWelcomePushIfDue(uid) {
     if (u.status === "banned") return "banned";
     const windowMs = envInt("WELCOME_PUSH_WINDOW_HOURS", 72) * 3600 * 1000;
     if (!u.createdAt || Date.now() - Number(u.createdAt) > windowMs) return "too_old";
-    if (!u.fcmToken || u.fcmToken === "NA") return "no_token";
+    const wTargets = pushTargets(u);
+    if (!wTargets.length) return "no_token";
 
     const claim = await db.ref(`users/${uid}/welcomePushSent`).transaction((cur) => (cur ? undefined : Date.now()));
     if (!claim.committed) return "already_sent";
     try {
-      await admin.messaging().send({
-        token: u.fcmToken,
+      const okCount = await sendToTargets(uid, wTargets, {
         data: { title, body: message, type: "welcome" },
         android: { priority: "high" },
       });
-      return "sent";
+      if (okCount > 0) return "sent";
+      // koi bhi token nahi gaya -- claim wapas, agla (naya) token aaye to dobara koshish ho sake
+      await db.ref(`users/${uid}/welcomePushSent`).remove().catch(() => {});
+      return "send_failed";
     } catch (e) {
       console.log(`⚠️ Welcome push failed uid=${uid}: ${e.message}`);
-      if (e.code === "messaging/registration-token-not-registered") {
-        await db.ref(`users/${uid}/fcmToken`).remove().catch(() => {});
-        // token hi kharab tha -- claim wapas, agla (naya) token aaye to dobara koshish ho sake
-      }
       await db.ref(`users/${uid}/welcomePushSent`).remove().catch(() => {});
       return "send_failed";
     }
@@ -866,6 +914,7 @@ app.post("/ensure-profile", verifyAuth, rl("authIp","ip"), rl("authAcc"), async 
       };
       if (cleanPhone) { newProfile.phone = cleanPhone; newProfile.phoneCountry = "+91"; }
       if (preExistingFcmToken) newProfile.fcmToken = preExistingFcmToken;
+      if (preSnap.exists()) { const wt = preSnap.child("webFcmToken").val(); if (typeof wt === "string" && wt) newProfile.webFcmToken = wt; if (preSnap.child("pushOffApp").val() === true) newProfile.pushOffApp = true; }
 
       let createdNow = false;
       const txResult = await uRef.transaction((current) => {
@@ -2390,23 +2439,18 @@ app.post("/send-idpass-push", verifyAuth, rl("push"), needIds("tournamentId"), a
       return res.json({ sent: 0, note: "no registered players" });
     }
 
-    const tokenSnaps = await Promise.all(
-      uids.map((uid) => db.ref(`users/${uid}/fcmToken`).get())
-    );
+    const targetLists = await Promise.all(uids.map((uid) => loadPushTargets(uid)));
+    const entries = [];
+    uids.forEach((uid, i) => targetLists[i].forEach((t) => entries.push({ uid, ...t })));
 
-    const pairs = uids
-      .map((uid, i) => ({ uid, token: tokenSnaps[i].val() }))
-      .filter((p) => typeof p.token === "string" && p.token.length > 0);
-
-    if (pairs.length === 0) {
+    if (entries.length === 0) {
       console.log("⚠️ Note: Kisi bhi player ka FCM token database me nahi mila.");
       return res.json({ sent: 0, note: "no fcm tokens on file" });
     }
 
-    const tokens = pairs.map((p) => p.token);
-    console.log(`✅ Bhej rahe hain ${tokens.length} users ko push notification...`);
+    console.log(`✅ Bhej rahe hain ${entries.length} devices ko push notification...`);
 
-    const message = {
+    const baseMsg = {
       data: {
         title: `ID PASS UPDATED FOR MATCH "${tournament.name}"`,
         body: `ID - "${tournament.roomId || ''}" PASS - "${tournament.roomPassword || ''}"`,
@@ -2414,27 +2458,11 @@ app.post("/send-idpass-push", verifyAuth, rl("push"), needIds("tournamentId"), a
         tournamentId: String(tournamentId),
       },
       android: { priority: "high" },
-      tokens,
     };
+    const result = await sendBulk(entries, () => baseMsg);
+    console.log(`✅ SUCCESS: ${result.success} sent, ${result.failed} failed.`);
 
-    const result = await admin.messaging().sendEachForMulticast(message);
-    console.log(`✅ SUCCESS: ${result.successCount} sent, ${result.failureCount} failed.`);
-
-    const cleanupPromises = [];
-    result.responses.forEach((r, i) => {
-      if (
-        !r.success &&
-        r.error &&
-        r.error.code === "messaging/registration-token-not-registered"
-      ) {
-        const badUid = pairs[i].uid;
-        console.log(`🗑️ Invalid token delete kar rahe hain UID: ${badUid}`);
-        cleanupPromises.push(db.ref(`users/${badUid}/fcmToken`).remove());
-      }
-    });
-    await Promise.all(cleanupPromises);
-
-    return res.json({ sent: result.successCount, failed: result.failureCount });
+    return res.json({ sent: result.success, failed: result.failed });
   } catch (err) {
     console.error("🔥 Server Error:", err);
     return res.status(500).json({ error: "Something went wrong" });
@@ -2490,26 +2518,19 @@ app.post("/send-result-push", verifyAuth, rl("push"), needIds("tournamentId"), a
       return res.json({ sent: 0, note: "no winners with prize > 0" });
     }
 
-    const tokenSnaps = await Promise.all(
-      winners.map((w) => db.ref(`users/${w.uid}/fcmToken`).get())
-    );
+    const winnerTargets = await Promise.all(winners.map((w) => loadPushTargets(w.uid)));
+    const entries = [];
+    winners.forEach((w, i) => winnerTargets[i].forEach((t) => entries.push({ uid: w.uid, prize: w.prize, ...t })));
 
-    const pairs = winners
-      .map((w, i) => ({ uid: w.uid, prize: w.prize, token: tokenSnaps[i].val() }))
-      .filter((p) => typeof p.token === "string" && p.token.length > 0);
-
-    if (pairs.length === 0) {
+    if (entries.length === 0) {
       console.log("⚠️ Note: Kisi bhi winner ka FCM token database me nahi mila.");
       return res.json({ sent: 0, note: "no fcm tokens on file" });
     }
 
-    console.log(`✅ Bhej rahe hain ${pairs.length} winners ko personalized push notification...`);
+    console.log(`✅ Bhej rahe hain ${entries.length} devices ko personalized push notification...`);
 
-    // Har winner ka amount alag hai isliye sendEachForMulticast (ek jaisa
-    // message sabko) use nahi ho sakta — har player ke liye alag Message
-    // object banate hain aur sendEach() se ek saath bhejte hain.
-    const messages = pairs.map((p) => ({
-      token: p.token,
+    // Har winner ka amount alag hai isliye har device ke liye alag Message banta hai.
+    const result = await sendBulk(entries, (p) => ({
       data: {
         title: `Result Declared - "${tournament.name}"`,
         body: `RESULT OF YOU MATCH "${tournament.name}" HAS BEEN DECLARED AND YOU WON ${p.prize} COINS`,
@@ -2519,25 +2540,9 @@ app.post("/send-result-push", verifyAuth, rl("push"), needIds("tournamentId"), a
       },
       android: { priority: "high" },
     }));
+    console.log(`✅ SUCCESS: ${result.success} sent, ${result.failed} failed.`);
 
-    const result = await admin.messaging().sendEach(messages);
-    console.log(`✅ SUCCESS: ${result.successCount} sent, ${result.failureCount} failed.`);
-
-    const cleanupPromises = [];
-    result.responses.forEach((r, i) => {
-      if (
-        !r.success &&
-        r.error &&
-        r.error.code === "messaging/registration-token-not-registered"
-      ) {
-        const badUid = pairs[i].uid;
-        console.log(`🗑️ Invalid token delete kar rahe hain UID: ${badUid}`);
-        cleanupPromises.push(db.ref(`users/${badUid}/fcmToken`).remove());
-      }
-    });
-    await Promise.all(cleanupPromises);
-
-    return res.json({ sent: result.successCount, failed: result.failureCount });
+    return res.json({ sent: result.success, failed: result.failed });
   } catch (err) {
     console.error("🔥 Server Error:", err);
     return res.status(500).json({ error: "Something went wrong" });
@@ -2573,16 +2578,14 @@ app.post("/send-user-push", verifyAuth, rl("push"), needIds("uid"), async (req, 
       return res.status(400).json({ error: "uid, title and body are required" });
     }
 
-    const tokenSnap = await db.ref(`users/${uid}/fcmToken`).get();
-    const token = tokenSnap.val();
+    const targets = await loadPushTargets(uid);
 
-    if (!token) {
-      console.log(`⚠️ Note: UID ${uid} ka FCM token database me nahi mila.`);
+    if (!targets.length) {
+      console.log(`⚠️ Note: UID ${uid} ka FCM token database me nahi mila (ya notification band hai).`);
       return res.json({ sent: 0, note: "no fcm token on file" });
     }
 
     const message = {
-      token,
       data: {
         title: String(title),
         body: String(body),
@@ -2592,17 +2595,12 @@ app.post("/send-user-push", verifyAuth, rl("push"), needIds("uid"), async (req, 
       android: { priority: "high" },
     };
 
-    try {
-      await admin.messaging().send(message);
-      console.log(`✅ SUCCESS: push bheja gaya UID: ${uid}`);
-      return res.json({ sent: 1 });
-    } catch (sendErr) {
-      console.log(`❌ Push send failed for uid=${uid}:`, sendErr.message);
-      if (sendErr.code === "messaging/registration-token-not-registered") {
-        await db.ref(`users/${uid}/fcmToken`).remove();
-      }
-      return res.json({ sent: 0, error: "push delivery failed" });
+    const okCount = await sendToTargets(uid, targets, message);
+    if (okCount > 0) {
+      console.log(`✅ SUCCESS: push bheja gaya UID: ${uid} (${okCount} device)`);
+      return res.json({ sent: okCount });
     }
+    return res.json({ sent: 0, error: "push delivery failed" });
   } catch (err) {
     console.error("🔥 Server Error:", err);
     return res.status(500).json({ error: "Something went wrong" });
@@ -2650,10 +2648,7 @@ app.post("/send-broadcast-push", verifyAuth, rl("push"), async (req, res) => {
 
     const pairs = [];
     usersSnap.forEach((child) => {
-      const token = child.val()?.fcmToken;
-      if (typeof token === "string" && token.length > 0) {
-        pairs.push({ uid: child.key, token });
-      }
+      pushTargets(child.val()).forEach((t) => pairs.push({ uid: child.key, ...t }));
     });
 
     if (pairs.length === 0) {
@@ -2663,13 +2658,6 @@ app.post("/send-broadcast-push", verifyAuth, rl("push"), async (req, res) => {
 
     console.log(`✅ Bhej rahe hain ${pairs.length} users ko broadcast push...`);
 
-    // FCM multicast ki 500 tokens/request limit ke hisaab se batches banao
-    const BATCH_SIZE = 500;
-    const batches = [];
-    for (let i = 0; i < pairs.length; i += BATCH_SIZE) {
-      batches.push(pairs.slice(i, i + BATCH_SIZE));
-    }
-
     const dataPayload = {
       title: String(title),
       body: String(body),
@@ -2677,39 +2665,9 @@ app.post("/send-broadcast-push", verifyAuth, rl("push"), async (req, res) => {
     };
     if (typeof imageUrl === "string" && /^https:\/\/[^\s"'<>`]{4,1000}$/.test(imageUrl.trim())) { dataPayload.imageUrl = imageUrl.trim(); dataPayload.image = imageUrl.trim(); } // APK FCMService 'image' key padhta hai
 
-    const batchResults = await Promise.all(
-      batches.map((batch) =>
-        admin.messaging().sendEachForMulticast({
-          data: dataPayload,
-          android: { priority: "high" },
-          tokens: batch.map((p) => p.token),
-        })
-      )
-    );
-
-    let successCount = 0;
-    let failureCount = 0;
-    const cleanupPromises = [];
-
-    batchResults.forEach((result, bIdx) => {
-      successCount += result.successCount;
-      failureCount += result.failureCount;
-      result.responses.forEach((r, i) => {
-        if (
-          !r.success &&
-          r.error &&
-          r.error.code === "messaging/registration-token-not-registered"
-        ) {
-          const badUid = batches[bIdx][i].uid;
-          console.log(`🗑️ Invalid token delete kar rahe hain UID: ${badUid}`);
-          cleanupPromises.push(db.ref(`users/${badUid}/fcmToken`).remove());
-        }
-      });
-    });
-    await Promise.all(cleanupPromises);
-
-    console.log(`✅ SUCCESS: ${successCount} sent, ${failureCount} failed.`);
-    return res.json({ sent: successCount, failed: failureCount, totalTokens: pairs.length });
+    const bres = await sendBulk(pairs, () => ({ data: dataPayload, android: { priority: "high" } }));
+    console.log(`✅ SUCCESS: ${bres.success} sent, ${bres.failed} failed.`);
+    return res.json({ sent: bres.success, failed: bres.failed, totalTokens: pairs.length });
   } catch (err) {
     console.error("🔥 Server Error:", err);
     return res.status(500).json({ error: "Something went wrong" });
@@ -2734,10 +2692,13 @@ const LDB_CACHE_MS = 3 * 60 * 1000;
 
 function computeLeaderboardData(usersData, tournamentsData, referralsData) {
   const matchCounts = {};
+  const killCounts = {};
   Object.values(tournamentsData || {}).forEach((t) => {
     if (t.registeredPlayers) {
       Object.keys(t.registeredPlayers).forEach((uid) => {
         matchCounts[uid] = (matchCounts[uid] || 0) + 1;
+        const kv = Number((t.registeredPlayers[uid] || {}).kills) || 0;
+        if (kv > 0) killCounts[uid] = (killCounts[uid] || 0) + kv;
       });
     }
   });
@@ -2768,6 +2729,7 @@ function computeLeaderboardData(usersData, tournamentsData, referralsData) {
       profileImageUrl: isVip ? (u.profileImageUrl || null) : null,
       profileEmoji: u.profileEmoji || "😀",
       xp, level, matchesPlayed, totalWin,
+      kills: killCounts[uid] || 0,
       weeklyLevel, weeklyMatches, weeklyWin,
       streak: Number(u.loginStreak) || 0,
       referralCount: referralCounts[uid] || 0,
@@ -2794,6 +2756,7 @@ function computeLeaderboardData(usersData, tournamentsData, referralsData) {
   return {
     level: top10(users, (a, b) => b.level - a.level || b.xp - a.xp),
     matches: top10(users, (a, b) => b.matchesPlayed - a.matchesPlayed),
+    kills: top10(users, (a, b) => b.kills - a.kills || b.matchesPlayed - a.matchesPlayed),
     earnings: top10(users, (a, b) => b.totalWin - a.totalWin),
     streak: top10(users, (a, b) => b.streak - a.streak),
     referrals: top10(users, (a, b) => b.referralCount - a.referralCount),
@@ -2807,7 +2770,7 @@ function computeLeaderboardData(usersData, tournamentsData, referralsData) {
 app.get("/leaderboard", rl("public", "ip"), async (req, res) => {
   try {
     const type = String(req.query.type || "overall");
-    const validTypes = ["level", "matches", "earnings", "streak", "referrals", "overall", "weekly"];
+    const validTypes = ["level", "matches", "earnings", "kills", "streak", "referrals", "overall", "weekly"];
     if (!validTypes.includes(type)) {
       return res.status(400).json({ error: "invalid type" });
     }
